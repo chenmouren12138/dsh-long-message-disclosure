@@ -11,6 +11,10 @@
  * - the trigger carries `aria-expanded` / `aria-controls`;
  * - the collapsed state mounts only the cropped preview, so the rest of the body
  *   is absent from the DOM, the accessibility tree, and the Tab sequence;
+ * - the collapsed card owns the rest of the message row: a body is dispatched as
+ *   several inline nodes (plain runs this cell renders plus reference chips other
+ *   cells render), so the card hides the following nodes while collapsed and the
+ *   trigger really sits at the end of the visible body;
  * - toggling keeps the trigger anchored in the viewport, and the correction is
  *   skipped while the reader follows the transcript tail so it never fights the
  *   host's follow / measurement machinery.
@@ -24,11 +28,28 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
+    // `react-dom` is part of the shell's platform seed; the disclosure needs a
+    // portal so its trigger can sit after the row's trailing inline nodes. Keep
+    // the bundle usable if a host ever ships without that seed.
+    const ReactDOM = (() => {
+      try {
+        return require('react-dom')
+      } catch {
+        return null
+      }
+    })()
 
     const NS = 'dsh-long-message-disclosure'
     const SLOT = 'conversation.user.text.node'
     const SLOT_KEY = 'text'
     const CONFIG_PATH = '/dsh-long-message-disclosure/config'
+
+    /** Marks the disclosure card in the DOM; one message row owns at most one. */
+    const DISCLOSURE_ATTR = 'data-lmd-disclosure'
+    /** Marks every plain text run this cell renders, so a card can hide it. */
+    const SEGMENT_ATTR = 'data-lmd-segment'
+    /** Marks the appended host that carries the trigger at the end of the row. */
+    const ACTIONS_ATTR = 'data-lmd-actions'
 
     /** Must mirror lib/config.js DEFAULTS, used when the Host route is absent. */
     const DEFAULTS = Object.freeze({
@@ -65,6 +86,7 @@ window.__ModuleLoader__.load({
 .lmd-body[data-open="false"]{max-height:calc((22px + var(--dsh-content-font-delta,0px)) * var(--lmd-lines,8));overflow:hidden}
 .lmd-fade{position:absolute;left:0;right:0;bottom:0;height:calc(22px + var(--dsh-content-font-delta,0px));pointer-events:none;background:linear-gradient(180deg,transparent 0%,var(--dsw-specific-bubble,var(--dsw-alias-bg-layer-1)) 94%)}
 .lmd-actions{display:flex;align-items:center;gap:8px;margin-top:2px;white-space:nowrap}
+.lmd-actions-host{display:block;max-width:100%}
 .lmd-toggle{display:inline-flex;align-items:center;gap:5px;border:0;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:var(--dsh-content-font-size-secondary,13px);line-height:1.5;padding:2px 6px;margin-left:-6px;border-radius:var(--dsw-radius-sm,6px);cursor:pointer;white-space:nowrap}
 .lmd-toggle:hover{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover,color-mix(in srgb,currentColor 8%,transparent))}
 .lmd-toggle:focus-visible{outline:2px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}
@@ -141,6 +163,15 @@ window.__ModuleLoader__.load({
       if (data && typeof data.display === 'string') return data.display
       if (data && typeof data.text === 'string') return data.text
       return typeof raw === 'string' ? raw : ''
+    }
+
+    /**
+     * Render one plain text run as an addressable inline element instead of a
+     * bare text node: a collapsed card hides the following runs, and only an
+     * element can carry `display: none`.
+     */
+    function segment(text) {
+      return h('span', { [SEGMENT_ATTR]: '' }, text)
     }
 
     const BREAKS = ['\n\n', '\n', '。', '！', '？', '；', '. ', '! ', '? ', '; ', '，', ', ', ' ']
@@ -221,18 +252,125 @@ window.__ModuleLoader__.load({
       }))
     }
 
+    /**
+     * The message-body row this card shares with the other inline nodes. The
+     * slot renderer wraps every entry in `<span data-slot … style="display:contents">`,
+     * so climb those wrappers until the inline flow that actually holds the
+     * row's siblings; a single-node body simply has no following siblings.
+     */
+    function resolveFlow(root) {
+      if (!root) return null
+      let anchor = root
+      let row = anchor.parentElement
+      while (row && row.hasAttribute('data-slot') && row.childElementCount === 1) {
+        anchor = row
+        row = anchor.parentElement
+      }
+      return row ? { anchor, row } : null
+    }
+
     /* -------------------------- disclosure container -------------------------- */
 
     function MessageDisclosure({ text, previewChars, previewLines, strategy, overrides, t }) {
       const reactId = React.useId()
       const bodyId = `lmd-body${reactId.replace(/[^a-zA-Z0-9_-]/g, '')}`
       const [open, setOpen] = React.useState(false)
+      const [suppressed, setSuppressed] = React.useState(false)
+      const [totalChars, setTotalChars] = React.useState(text.length)
+      const [actionsHost, setActionsHost] = React.useState(null)
       const buttonRef = React.useRef(null)
+      const rootRef = React.useRef(null)
       const anchorRef = React.useRef(null)
+      const hiddenRef = React.useRef([])
+      const hostRef = React.useRef(null)
+      const suppressedRef = React.useRef(false)
       const preview = React.useMemo(
         () => cropPreview(text, previewChars, strategy),
         [text, previewChars, strategy],
       )
+
+      // A message body dispatches several inline nodes: this cell owns the plain
+      // runs, other cells own the reference chips, and every node renders in its
+      // own slot wrapper inside the row. Only the first long run may own the
+      // disclosure; later long runs are already inside its collapsed region and
+      // stay plain text so expanding never reveals a nested second toggle.
+      React.useLayoutEffect(() => {
+        const root = rootRef.current
+        const flow = resolveFlow(root)
+        if (!root || !flow) return
+        for (let prev = flow.anchor.previousElementSibling; prev; prev = prev.previousElementSibling) {
+          if (prev.querySelector(`[${DISCLOSURE_ATTR}]`)) {
+            suppressedRef.current = true
+            root.removeAttribute(DISCLOSURE_ATTR)
+            setSuppressed(true)
+            return
+          }
+        }
+      }, [])
+
+      // The trigger belongs to the end of the whole message body, not just to this
+      // text run: portal it into a host element kept as the row's last inline child.
+      // Collapsed it follows the clipped preview (the rest of the row is hidden);
+      // expanded it follows the trailing reference chips and text runs, so both the
+      // expand and the collapse label stay at the bottom of the text.
+      React.useLayoutEffect(() => {
+        if (suppressedRef.current || !ReactDOM) return
+        const root = rootRef.current
+        const flow = resolveFlow(root)
+        if (!root || !flow) return
+        const host = document.createElement('div')
+        host.className = 'lmd-actions-host'
+        host.setAttribute(ACTIONS_ATTR, '')
+        flow.row.appendChild(host)
+        hostRef.current = host
+        setActionsHost(host)
+        return () => {
+          if (hostRef.current === host) hostRef.current = null
+          host.remove()
+        }
+      }, [])
+
+      // The collapsed card owns the rest of the message row: hide every following
+      // inline sibling (plain runs and reference chips alike) so the trigger ends
+      // up at the true bottom of the visible body. Restoring on expand and on
+      // unmount keeps the host's own DOM intact, and a child-list observer keeps
+      // both the collapse and the trigger's last position honest while the row
+      // re-renders.
+      React.useLayoutEffect(() => {
+        if (suppressedRef.current) return
+        const root = rootRef.current
+        const flow = resolveFlow(root)
+        if (!root || !flow) return
+        const hidden = hiddenRef.current
+        const restore = () => {
+          for (const entry of hidden) entry.element.style.display = entry.display
+          hidden.length = 0
+        }
+        const apply = () => {
+          restore()
+          const host = hostRef.current
+          let sum = text.length
+          for (let next = flow.anchor.nextElementSibling; next; next = next.nextElementSibling) {
+            if (next === host) continue
+            sum += (next.textContent ?? '').length
+            if (!open) {
+              hidden.push({ element: next, display: next.style.display })
+              next.style.display = 'none'
+            }
+          }
+          if (host && flow.row.lastElementChild !== host) flow.row.appendChild(host)
+          setTotalChars((current) => (current === sum ? current : sum))
+        }
+        apply()
+        if (open) return restore
+        if (typeof MutationObserver === 'undefined') return restore
+        const observer = new MutationObserver(apply)
+        observer.observe(flow.row, { childList: true })
+        return () => {
+          observer.disconnect()
+          restore()
+        }
+      }, [open, text])
 
       // Keep the trigger — the reader's eye position — stable across the toggle.
       React.useLayoutEffect(() => {
@@ -257,9 +395,10 @@ window.__ModuleLoader__.load({
         setOpen((value) => !value)
       }, [])
 
-      const total = text.length
+      if (suppressed) return segment(text)
+
       const countLabel = fill(copyText(t, overrides, 'count', FALLBACK['disclosure.count']), {
-        count: total.toLocaleString(),
+        count: totalChars.toLocaleString(),
       })
       const actionLabel = open
         ? copyText(t, overrides, 'collapse', FALLBACK['disclosure.collapse'])
@@ -268,8 +407,23 @@ window.__ModuleLoader__.load({
         shown: preview.body.length.toLocaleString(),
       })
 
-      return h('div', {
+      const actions = h('div', { className: 'lmd-actions' },
+        h('button', {
+          ref: buttonRef,
+          type: 'button',
+          className: 'lmd-toggle',
+          'aria-expanded': open,
+          'aria-controls': bodyId,
+          onClick: toggle,
+        },
+        h(Chevron, { open }),
+        h('span', { className: 'lmd-actionText' }, actionLabel),
+        h('span', { className: 'lmd-count' }, countLabel)))
+
+      const card = h('div', {
+        ref: rootRef,
         className: 'lmd-root',
+        [DISCLOSURE_ATTR]: '',
         'data-lmd': 'disclosure',
         'data-lmd-open': open ? 'true' : 'false',
       },
@@ -282,18 +436,11 @@ window.__ModuleLoader__.load({
           title: open ? undefined : croppedLabel,
         }, open ? text : preview.body),
         open ? null : h('span', { className: 'lmd-fade', 'aria-hidden': 'true' })),
-      h('div', { className: 'lmd-actions' },
-        h('button', {
-          ref: buttonRef,
-          type: 'button',
-          className: 'lmd-toggle',
-          'aria-expanded': open,
-          'aria-controls': bodyId,
-          onClick: toggle,
-        },
-        h(Chevron, { open }),
-        h('span', { className: 'lmd-actionText' }, actionLabel),
-        h('span', { className: 'lmd-count' }, countLabel))))
+      // Without the portal seed the trigger stays inside the card (legacy layout).
+      ReactDOM ? null : actions)
+
+      if (!ReactDOM) return card
+      return h(React.Fragment, null, card, actionsHost ? ReactDOM.createPortal(actions, actionsHost) : null)
     }
 
     /* ------------------------------ slot renderer ----------------------------- */
@@ -302,12 +449,13 @@ window.__ModuleLoader__.load({
       /**
        * The message-body text cell. Short bodies, disabled policy, and
        * non-interactive surfaces (queue previews, pending echoes) stay plain
-       * inline text, exactly like the shipped renderer.
+       * inline text — rendered as an addressable run so a collapsed card in the
+       * same row can hide it — exactly like the shipped renderer.
        */
       function LongTextNode(props) {
         const text = readNodeText(props.node, props.raw)
         if (!policy.enabled || props.interactive !== true || text.length <= policy.threshold) {
-          return h(React.Fragment, null, text)
+          return segment(text)
         }
         return h(MessageDisclosure, {
           text,

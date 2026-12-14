@@ -10,6 +10,15 @@
 import { Config, DEFAULTS, publicConfig, resolveConfig } from './lib/config.js'
 
 export const name = 'dsh-long-message-disclosure'
+
+/**
+ * The config route lives on the Host HTTP server. `webServer` activates
+ * asynchronously, so a bare `ctx.get('webServer')` in `apply` observes a
+ * half-built tree and the route is silently lost; injecting the service makes
+ * the loader start this row only once the server exists.
+ */
+export const inject = ['webServer']
+
 export { Config }
 
 const CONFIG_PATH = '/dsh-long-message-disclosure/config'
